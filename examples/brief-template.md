@@ -1,18 +1,9 @@
-# 任务书模板
+# Task Brief Template
 
-## 目标
-一句话说明要实现、重构或排查什么问题，以及预期结果。
+## Goal
+Inspect the repository, add unit tests for the target module, and verify all tests pass.
 
-## 修改范围与约束
-- **允许修改**：`src/example.py`、`tests/test_example.py`
-- **禁止修改**：`config/prod.yaml`、锁文件及其他无关模块
-- **网络与凭据**：禁止执行 `git push`、发布命令或读取外部敏感凭据
-
-## 验收标准
-1. 保持改动最小化，代码风格与现有仓库一致。
-2. 在本地运行验收命令并全部通过：
-   ```bash
-   pytest tests/test_example.py
-   ```
-3. 将改动文件清单、关键设计决策与验收命令实测输出写入本次任务目录的 `result.md`。
-4. 全部验收通过后，在 `result.md` 最后一行单独写 `DONE`。
+## Constraints
+- Only modify files inside `PROJECT_DIR`.
+- Do not touch unrelated files or credentials.
+- Report exact files modified and command outputs in `result.md`.

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gemini-app": {
+      "command": "C:\\Users\\<YOUR_USER>\\AppData\\Local\\geminidock\\bin\\geminidock-mcp.cmd",
+      "args": []
+    }
+  }
+}
