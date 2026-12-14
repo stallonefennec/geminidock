@@ -17,7 +17,8 @@ from geminidock_win.platform_utils import (
     windows_to_wsl_path,
     wsl_to_windows_path,
 )
-from geminidock_win.runner import dispatch_task, has_done_marker, list_tasks, main as runner_main, run_doctor
+from geminidock_win.cdp_backend import cdp_doctor
+from geminidock_win.runner import dispatch_task, has_done_marker, list_tasks, main as runner_main, pack_context_files, run_doctor
 
 
 class TestPlatformUtils(unittest.TestCase):
@@ -100,6 +101,19 @@ class TestRunnerAndMockUia(unittest.TestCase):
         brief.write_text("Refactor utils.py", encoding="utf-8")
         exit_code = runner_main(["--mock", "--dir", str(self.proj), "--brief", str(brief), "--poll", "0.05", "--timeout", "0.2"])
         self.assertEqual(exit_code, 0)
+
+    def test_pack_context_files(self):
+        sample = self.proj / "hello.py"
+        sample.write_text("print('hi')\nprint('bye')\n", encoding="utf-8")
+        packed = pack_context_files(self.proj, ["hello.py", "missing.py"])
+        self.assertIn("1: print('hi')", packed)
+        self.assertIn("missing.py` (NOT FOUND)", packed)
+
+    def test_cdp_doctor_shape(self):
+        res = cdp_doctor(self.state, port=19999)
+        self.assertIsInstance(res, dict)
+        self.assertIn("chrome_exe", res)
+        self.assertIn("cdp_reachable", res)
 
 
 class TestMcpServer(unittest.TestCase):

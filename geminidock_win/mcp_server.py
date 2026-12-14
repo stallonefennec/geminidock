@@ -29,6 +29,25 @@ TOOLS = [
                     "description": "当 UIA ValuePattern 不可用时是否允许临时聚焦粘贴兜底（默认 false）",
                     "default": False,
                 },
+                "backend": {
+                    "type": "string",
+                    "enum": ["cdp", "uia"],
+                    "description": "执行后端：cdp（独立 Chrome 零抢焦点真并行）或 uia（本机 Gemini.exe）",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "自动打包进 brief.md 的本机文件路径列表（相对 dir 或绝对路径）",
+                },
+                "require_model": {
+                    "type": "string",
+                    "description": "模型强门禁（如 Neon），不匹配则立即中止不误发",
+                },
+                "stall_sec": {
+                    "type": "number",
+                    "description": "生成停滞熔断阈值（秒），默认 60",
+                    "default": 60,
+                },
             },
             "required": ["dir", "brief_text"],
         },
@@ -69,7 +88,17 @@ def _mock_enabled() -> bool:
     return os.environ.get("GEMINIDOCK_MOCK_UIA", "").strip().lower() in {"1", "true", "yes"}
 
 
-def _handle_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: str = "", allow_focus: bool = False) -> dict:
+def _handle_dispatch(
+    project_dir: str,
+    brief_text: str,
+    timeout: float,
+    conv_id: str = "",
+    allow_focus: bool = False,
+    backend: str = "",
+    files: list[str] | None = None,
+    require_model: str = "",
+    stall_sec: float = 60.0,
+) -> dict:
     poll = float(os.environ.get("GEMINIDOCK_POLL_SEC", "2.0"))
     code, record = dispatch_task(
         project_dir_raw=project_dir,
@@ -79,6 +108,10 @@ def _handle_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id:
         conv_id=conv_id,
         allow_focus_fallback=allow_focus,
         mock=_mock_enabled(),
+        backend=backend,
+        files=files,
+        require_model=require_model,
+        stall_sec=stall_sec,
     )
     if code != 0:
         err = record.get("error") or f"exit {code}"
@@ -126,6 +159,10 @@ def handle_request(req: dict) -> dict | None:
                 args["brief_text"],
                 float(args.get("timeout", 15)),
                 allow_focus=bool(args.get("allow_focus_fallback", False)),
+                backend=str(args.get("backend", "")),
+                files=args.get("files"),
+                require_model=str(args.get("require_model", "")),
+                stall_sec=float(args.get("stall_sec", 60.0)),
             )
         elif name == "followup":
             res = _handle_dispatch(
@@ -133,12 +170,16 @@ def handle_request(req: dict) -> dict | None:
                 args["text"],
                 float(args.get("timeout", 15)),
                 conv_id=str(args["conv_id"]),
+                backend=str(args.get("backend", "")),
+                files=args.get("files"),
+                require_model=str(args.get("require_model", "")),
+                stall_sec=float(args.get("stall_sec", 60.0)),
             )
         elif name == "status":
             tasks = list_tasks(show_all=bool(args.get("all", False)))
             res = {"content": [{"type": "text", "text": json.dumps(tasks, ensure_ascii=False, indent=2)}]}
         elif name == "doctor":
-            code, summary = run_doctor(mock=_mock_enabled())
+            code, summary = run_doctor(mock=_mock_enabled(), backend=str(args.get("backend", "")))
             res = {"isError": code != 0, "content": [{"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}]}
         else:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}

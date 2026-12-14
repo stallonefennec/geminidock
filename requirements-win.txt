@@ -1,3 +1,4 @@
-# Windows UI Automation COM runtime dependencies (pure Python, zero compiler needed)
+# Windows UI Automation COM + lightweight CDP runtime dependencies (pure Python, zero compiler needed)
 uiautomation>=2.0.20
 comtypes>=1.4.0
+websockets>=12.0
