@@ -45,8 +45,8 @@ TOOLS = [
                 },
                 "stall_sec": {
                     "type": "number",
-                    "description": "生成停滞熔断阈值（秒），默认 60",
-                    "default": 60,
+                    "description": "生成停滞熔断阈值（秒），默认 180",
+                    "default": 180,
                 },
             },
             "required": ["dir", "brief_text"],
@@ -97,7 +97,7 @@ def _handle_dispatch(
     backend: str = "",
     files: list[str] | None = None,
     require_model: str = "",
-    stall_sec: float = 60.0,
+    stall_sec: float = 180.0,
 ) -> dict:
     poll = float(os.environ.get("GEMINIDOCK_POLL_SEC", "2.0"))
     code, record = dispatch_task(
@@ -162,7 +162,7 @@ def handle_request(req: dict) -> dict | None:
                 backend=str(args.get("backend", "")),
                 files=args.get("files"),
                 require_model=str(args.get("require_model", "")),
-                stall_sec=float(args.get("stall_sec", 60.0)),
+                stall_sec=float(args.get("stall_sec", 180.0)),
             )
         elif name == "followup":
             res = _handle_dispatch(
@@ -173,7 +173,7 @@ def handle_request(req: dict) -> dict | None:
                 backend=str(args.get("backend", "")),
                 files=args.get("files"),
                 require_model=str(args.get("require_model", "")),
-                stall_sec=float(args.get("stall_sec", 60.0)),
+                stall_sec=float(args.get("stall_sec", 180.0)),
             )
         elif name == "status":
             tasks = list_tasks(show_all=bool(args.get("all", False)))

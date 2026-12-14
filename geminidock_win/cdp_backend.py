@@ -179,6 +179,76 @@ def _spawn_detached(cmd: list[str]) -> subprocess.Popen[bytes]:
     return subprocess.Popen(cmd, **kwargs)
 
 
+def _pid_file(state_dir: Path) -> Path:
+    return state_dir / "cdp_chrome.pid"
+
+
+def stop_cdp_browser(state_dir: Path, port: int = DEFAULT_CDP_PORT) -> tuple[int, str]:
+    """Gracefully stop ONLY the dedicated geminidock CDP Chrome instance (never touches daily Chrome)."""
+    profile_str = str(_profile_dir(state_dir).resolve())
+    stopped_any = False
+
+    # 1. Try graceful CDP Browser.close if port is listening
+    ver = _probe_cdp_version(port)
+    if ver and ver.get("webSocketDebuggerUrl"):
+        try:
+            client = CdpPageClient(str(ver["webSocketDebuggerUrl"]), open_timeout=4.0)
+            try:
+                client.call("Browser.close", timeout=4.0)
+                stopped_any = True
+            finally:
+                client.close()
+        except Exception:
+            pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _probe_cdp_version(port) is not None:
+            time.sleep(0.2)
+
+    # 2. Terminate any remaining Chrome process strictly matching the full dedicated profile_dir path
+    if sys.platform == "win32":
+        escaped = profile_str.replace("'", "''")
+        ps = (
+            f"$p = '{escaped}'; "
+            "$procs = Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" "
+            "| Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; "
+            "foreach ($pr in $procs) { Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output $pr.ProcessId }"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.stdout.strip():
+                stopped_any = True
+        except Exception:
+            pass
+    else:
+        try:
+            r = subprocess.run(["pkill", "-f", profile_str], capture_output=True, timeout=5)
+            if r.returncode == 0:
+                stopped_any = True
+        except Exception:
+            pass
+
+    # Wait up to 3s for CDP port release
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and _probe_cdp_version(port) is not None:
+        time.sleep(0.2)
+
+    try:
+        _pid_file(state_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    if _probe_cdp_version(port) is not None:
+        return EXIT_CDP_ERROR, f"CDP port {DEFAULT_CDP_HOST}:{port} is still active after stop attempt."
+    if stopped_any:
+        return EXIT_OK, f"Stopped dedicated geminidock CDP browser ({profile_str})."
+    return EXIT_OK, "No running dedicated geminidock CDP browser found."
+
+
 def launch_login_browser(state_dir: Path) -> tuple[int, str]:
     chrome_exe = find_chrome_exe()
     if not chrome_exe:
@@ -186,6 +256,9 @@ def launch_login_browser(state_dir: Path) -> tuple[int, str]:
             EXIT_CDP_UNAVAILABLE,
             "Chrome/Edge executable not found. Set GEMINIDOCK_CHROME_PATH to chrome.exe.",
         )
+
+    # Release dedicated profile lock before launching clean login window
+    stop_cdp_browser(state_dir, port=DEFAULT_CDP_PORT)
 
     profile = _profile_dir(state_dir)
     profile.mkdir(parents=True, exist_ok=True)
@@ -525,10 +598,17 @@ _JS_STATE_SNAPSHOT = r"""
   const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
   const lastText = lastMsg ? (lastMsg.innerText || "").trim() : "";
 
+  const thoughts = Array.from(
+    document.querySelectorAll("model-thoughts, [data-test-id*='thought'], .thought-content, .thoughts-header-button")
+  );
+  const lastThought = thoughts.length > 0 ? thoughts[thoughts.length - 1] : null;
+  const thoughtText = lastThought ? (lastThought.innerText || "").trim() : "";
+
   return {
     isGenerating: Boolean(stopBtn),
     copyCount: copyBtns.length,
     lastLen: lastText.length,
+    thoughtSig: `${thoughtText.length}:${thoughtText.slice(-40)}`,
     href: String(window.location.href || ""),
   };
 })()
@@ -622,7 +702,7 @@ def cdp_run_prompt(
     conv_url: str = "",
     require_model: str = "",
     timeout_sec: float = 900.0,
-    stall_sec: float = 60.0,
+    stall_sec: float = 180.0,
     poll_sec: float = 2.0,
     port: int = DEFAULT_CDP_PORT,
     headless: bool = True,
@@ -711,11 +791,12 @@ def cdp_run_prompt(
         if not sent:
             return EXIT_CDP_ERROR, {"error": "Send button did not become enabled after text injection."}
 
-        # Poll generation progress with stall breaker.
+        # Poll generation progress with thinking-aware stall breaker.
         start_ts = time.monotonic()
         overall_deadline = start_ts + timeout_sec
         last_change_ts = start_ts
         last_seen_len = pre_last_len
+        last_thought_sig = str(pre_snap.get("thoughtSig", ""))
         saw_generating = False
         saw_new_output = False
         final_url = target_url
@@ -736,6 +817,7 @@ def cdp_run_prompt(
             is_generating = bool(snap.get("isGenerating", False))
             copy_count = int(snap.get("copyCount", 0))
             curr_len = int(snap.get("lastLen", 0))
+            thought_sig = str(snap.get("thoughtSig", ""))
             if snap.get("href"):
                 final_url = str(snap["href"])
 
@@ -747,6 +829,10 @@ def cdp_run_prompt(
                 last_change_ts = now
                 if curr_len > 0:
                     saw_new_output = True
+            elif thought_sig and thought_sig != last_thought_sig:
+                # Thinking heartbeat prevents false stall abort without masking empty body
+                last_thought_sig = thought_sig
+                last_change_ts = now
 
             if is_generating and (now - last_change_ts) >= stall_sec:
                 return (

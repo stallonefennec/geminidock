@@ -26,6 +26,7 @@ from .cdp_backend import (
     cdp_doctor,
     cdp_run_prompt,
     launch_login_browser,
+    stop_cdp_browser,
 )
 from .platform_utils import (
     IS_WINDOWS,
@@ -134,7 +135,7 @@ def dispatch_task(
     backend: str = "",
     files: list[str] | None = None,
     require_model: str = "",
-    stall_sec: float = 60.0,
+    stall_sec: float = 180.0,
     headless: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     project_dir = normalize_project_dir(project_dir_raw)
@@ -407,11 +408,12 @@ def main(argv: list[str] | None = None) -> int:
     p_disp.add_argument("--backend", dest="disp_backend", choices=["uia", "cdp"], default="", help="Override backend (cdp or uia)")
     p_disp.add_argument("--file", dest="disp_files", action="append", default=[], help="Attach local project file(s) to brief")
     p_disp.add_argument("--require-model", dest="disp_model", default="", help="Abort if active model does not match (e.g. Neon)")
-    p_disp.add_argument("--stall-sec", dest="disp_stall", type=float, default=60.0, help="Abort if output stalls for N seconds")
+    p_disp.add_argument("--stall-sec", dest="disp_stall", type=float, default=180.0, help="Abort if output stalls for N seconds (default 180)")
     p_disp.add_argument("--headed", dest="disp_headed", action="store_true", help="Run CDP Chrome with visible window instead of headless")
 
     p_login = sub.add_parser("login", help="Open clean Chrome profile for one-time Google sign-in (CDP backend)")
     p_login.add_argument("--backend", dest="login_backend", choices=["cdp"], default="cdp")
+    sub.add_parser("stop", help="Gracefully stop dedicated background CDP Chrome browser")
 
     p_stat = sub.add_parser("status", help="Show running or historical tasks")
     p_stat.add_argument("--all", action="store_true", help="Include completed/failed tasks")
@@ -427,6 +429,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "login":
         code, msg = launch_login_browser(get_state_dir())
+        print(msg)
+        return code
+
+    if args.subcommand == "stop":
+        code, msg = stop_cdp_browser(get_state_dir(), port=DEFAULT_CDP_PORT)
         print(msg)
         return code
 
@@ -479,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
             backend=(getattr(args, "disp_backend", "") or args.backend),
             files=getattr(args, "disp_files", None),
             require_model=getattr(args, "disp_model", ""),
-            stall_sec=float(getattr(args, "disp_stall", 60.0)),
+            stall_sec=float(getattr(args, "disp_stall", 180.0)),
             headless=not bool(getattr(args, "disp_headed", False)),
         )
         if code != 0:
