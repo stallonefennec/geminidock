@@ -359,34 +359,113 @@ def _value_applied(val_pat: Any, text: str) -> bool:
         return False
 
 
-def _paste_into_composer(auto: Any, win: Any, composer: Any, text: str) -> None:
+def _force_foreground(target_hwnd: int) -> bool:
+    """Reliably bring target_hwnd to foreground using AttachThreadInput (bypasses Windows foreground lock)."""
+    if sys.platform != "win32" or not target_hwnd:
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        if user32.IsIconic(target_hwnd):
+            user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+            time.sleep(0.35)
+        fg = int(user32.GetForegroundWindow() or 0)
+        if fg == target_hwnd:
+            return True
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        tgt_tid = user32.GetWindowThreadProcessId(target_hwnd, None)
+        attached_fg = False
+        attached_tgt = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+                attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+            user32.BringWindowToTop(target_hwnd)
+            user32.SetForegroundWindow(target_hwnd)
+            user32.SetFocus(target_hwnd)
+        finally:
+            if attached_tgt:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        time.sleep(0.05)
+        return int(user32.GetForegroundWindow() or 0) == target_hwnd
+    except Exception:
+        return False
+
+
+def _bring_to_foreground(win: Any) -> int:
+    """Bring target window to foreground as fast as possible and return previous foreground HWND."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+
+        prev_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        hwnd = int(getattr(win, "NativeWindowHandle", 0) or 0)
+        if hwnd:
+            _force_foreground(hwnd)
+        return prev_hwnd
+    except Exception:
+        return 0
+
+
+def _restore_foreground(prev_hwnd: int, current_win: Any = None) -> bool:
+    if sys.platform != "win32" or not prev_hwnd:
+        return False
+    cur_hwnd = int(getattr(current_win, "NativeWindowHandle", 0) or 0) if current_win is not None else 0
+    if cur_hwnd and prev_hwnd == cur_hwnd:
+        return True
+    return _force_foreground(prev_hwnd)
+
+
+def _find_copy_buttons(win: Any) -> list[Any]:
+    btns = []
+    for ctrl, depth in _walk_uia_tree(win, max_depth=35, max_nodes=4000):
+        try:
+            if depth >= 20 and (ctrl.ControlTypeName or "") == "ButtonControl":
+                nm = (ctrl.Name or "").strip()
+                if nm in {"Copy", "Copy response"} and ctrl.IsEnabled:
+                    btns.append(ctrl)
+        except Exception:
+            continue
+    return btns
+
+
+def _paste_into_composer(auto: Any, win: Any, composer: Any, text: str) -> tuple[int, int]:
+    """Paste text with minimal foreground hold time; returns (fg_ms, prev_hwnd)."""
     prev_clip = None
     try:
         prev_clip = auto.GetClipboardText()
     except Exception:
         prev_clip = None
+    # Pre-load clipboard BEFORE stealing foreground
+    auto.SetClipboardText(text)
+    t0 = time.perf_counter()
+    prev_hwnd = _bring_to_foreground(win)
     try:
-        win.SwitchToThisWindow()
-        time.sleep(0.25)
-        composer.Click(simulateMove=False)
-        time.sleep(0.15)
-        # Clear any existing draft then paste via Win32 Ctrl+V (reliable on Chromium ql-editor)
+        composer.SetFocus()
+        time.sleep(0.03)
         auto.PressKey(auto.Keys.VK_CONTROL)
-        auto.SendKey(auto.Keys.VK_A, waitTime=0.05)
+        auto.SendKey(auto.Keys.VK_A, waitTime=0.02)
+        auto.SendKey(auto.Keys.VK_V, waitTime=0.05)
         auto.ReleaseKey(auto.Keys.VK_CONTROL)
-        auto.SendKey(auto.Keys.VK_DELETE, waitTime=0.05)
-        auto.SetClipboardText(text)
-        time.sleep(0.05)
-        auto.PressKey(auto.Keys.VK_CONTROL)
-        auto.SendKey(auto.Keys.VK_V, waitTime=0.1)
-        auto.ReleaseKey(auto.Keys.VK_CONTROL)
-        time.sleep(0.35)
     finally:
-        if prev_clip is not None:
-            try:
-                auto.SetClipboardText(prev_clip)
-            except Exception:
-                pass
+        if prev_hwnd:
+            _restore_foreground(prev_hwnd, win)
+        fg_ms = int(round((time.perf_counter() - t0) * 1000))
+    # Give Chromium/Angular a moment in background to process the paste before restoring clipboard
+    time.sleep(0.15)
+    if prev_clip is not None:
+        try:
+            auto.SetClipboardText(prev_clip)
+        except Exception:
+            pass
+    return fg_ms, prev_hwnd
 
 
 def _win_send(selectors: dict[str, Any], text: str, conv_id: str, allow_focus_fallback: bool) -> UiaResult:
@@ -400,21 +479,40 @@ def _win_send(selectors: dict[str, Any], text: str, conv_id: str, allow_focus_fa
 
         composer = _find_composer(win, selectors)
         if composer is None:
+            # If Gemini is currently on Usage/Settings, navigate to New chat and retry once
+            new_chat_re = re.compile(selectors.get("new_chat_button_regex", r"(?i)(new chat|新对话)"))
+            for ctrl, _ in _walk_uia_tree(win, max_depth=25, max_nodes=1500):
+                try:
+                    if ctrl.ControlTypeName in {"HyperlinkControl", "ButtonControl"} and new_chat_re.search((ctrl.Name or "").strip()):
+                        win.SwitchToThisWindow()
+                        time.sleep(0.2)
+                        ctrl.Click(simulateMove=False)
+                        time.sleep(1.5)
+                        composer = _find_composer(win, selectors)
+                        break
+                except Exception:
+                    continue
+        if composer is None:
             return UiaResult(
                 ok=False,
                 code=14,
                 message="Could not locate Gemini prompt input box via UIA. Run `geminidock inspect` to check control names.",
             )
 
+        pre_copy_count = len(_find_copy_buttons(win))
         method = "value_pattern"
         injected = False
+        fg_ms = 0
+        prev_hwnd = 0
+        cls = (composer.ClassName or "").strip()
         val_pat = None
         try:
             val_pat = composer.GetValuePattern()
         except Exception:
             val_pat = None
 
-        if val_pat is not None and not getattr(val_pat, "IsReadOnly", False):
+        # Quill (ql-editor) in Chromium ignores ValuePattern for Angular input events, so paste directly
+        if "ql-editor" not in cls and val_pat is not None and not getattr(val_pat, "IsReadOnly", False):
             try:
                 val_pat.SetValue(text)
                 time.sleep(0.15)
@@ -423,9 +521,8 @@ def _win_send(selectors: dict[str, Any], text: str, conv_id: str, allow_focus_fa
                 injected = False
 
         if not injected:
-            cls = (composer.ClassName or "").strip()
             if allow_focus_fallback or "ql-editor" in cls:
-                _paste_into_composer(auto, win, composer, text)
+                fg_ms, prev_hwnd = _paste_into_composer(auto, win, composer, text)
                 method = "focus_clipboard_paste"
                 injected = True
             else:
@@ -448,27 +545,40 @@ def _win_send(selectors: dict[str, Any], text: str, conv_id: str, allow_focus_fa
                         ),
                     )
 
-        time.sleep(0.2)
+        # Invoke Send in background (foreground already restored!)
         send_btn = _find_button(win, selectors["send_button_regex"])
+        if send_btn is None:
+            time.sleep(0.25)
+            send_btn = _find_button(win, selectors["send_button_regex"])
         if send_btn is not None:
             inv = send_btn.GetInvokePattern()
             if inv is not None:
                 inv.Invoke()
             else:
                 send_btn.Click(simulateMove=False)
-        elif allow_focus_fallback or method == "focus_clipboard_paste":
-            auto.SendKey(auto.Keys.VK_RETURN, waitTime=0.05)
         else:
             return UiaResult(
                 ok=False,
                 code=14,
-                message="Send button not found via UIA. Run `geminidock inspect` to verify the button label.",
+                message="Send button not found via UIA after paste. Run `geminidock inspect` to verify the button label.",
             )
+
+        # Ensure previous foreground window stays active even if Invoke() nudged Gemini
+        restored_fg = _restore_foreground(prev_hwnd, win) if prev_hwnd else True
 
         return UiaResult(
             ok=True,
             message="Dispatched prompt to Gemini Desktop",
-            data={"title": title, "pid": pid, "conv_id": conv_id or f"win-{pid}-{int(time.time())}", "method": method, "chars": len(text)},
+            data={
+                "title": title,
+                "pid": pid,
+                "conv_id": conv_id or f"win-{pid}-{int(time.time())}",
+                "method": method,
+                "chars": len(text),
+                "pre_copy_count": pre_copy_count,
+                "fg_ms": fg_ms,
+                "restored_fg": restored_fg,
+            },
         )
 
 
@@ -504,6 +614,48 @@ def _win_status(selectors: dict[str, Any]) -> UiaResult:
         )
 
 
+def _win_capture(selectors: dict[str, Any], min_copy_count: int = 1) -> UiaResult:
+    """Capture the latest Gemini response in background via Copy button InvokePattern."""
+    auto = _import_uia()
+    with auto.UIAutomationInitializerInThread():
+        hit = _find_gemini_window(auto, selectors)
+        if not hit:
+            return UiaResult(ok=False, code=10, message="Gemini Desktop window not found.")
+        _, win, *_ = hit
+        stop_btn = _find_button(win, selectors["stop_button_regex"])
+        if stop_btn is not None:
+            return UiaResult(ok=True, message="Still generating", data={"ready": False, "generating": True})
+        copy_btns = _find_copy_buttons(win)
+        if len(copy_btns) < max(1, min_copy_count):
+            return UiaResult(
+                ok=True,
+                message="Waiting for new response",
+                data={"ready": False, "generating": False, "copy_count": len(copy_btns)},
+            )
+        target_btn = copy_btns[-1]
+        inv = target_btn.GetInvokePattern()
+        if inv is None:
+            return UiaResult(ok=True, message="Copy button lacks InvokePattern", data={"ready": False})
+        prev_clip = None
+        try:
+            prev_clip = auto.GetClipboardText()
+        except Exception:
+            prev_clip = None
+        try:
+            inv.Invoke()
+            time.sleep(0.35)
+            text = (auto.GetClipboardText() or "").strip()
+        finally:
+            if prev_clip is not None:
+                try:
+                    auto.SetClipboardText(prev_clip)
+                except Exception:
+                    pass
+        if not text:
+            return UiaResult(ok=True, message="Copied text empty", data={"ready": False})
+        return UiaResult(ok=True, message="Captured response via UIA Copy", data={"ready": True, "text": text, "copy_count": len(copy_btns)})
+
+
 def run_helper(command: str, args: argparse.Namespace, state_dir: Path | None = None) -> UiaResult:
     if _is_mock_mode(getattr(args, "mock", False)):
         return _mock_dispatch(command, args)
@@ -512,7 +664,7 @@ def run_helper(command: str, args: argparse.Namespace, state_dir: Path | None = 
         if command == "probe":
             return _win_probe(selectors)
         if command == "inspect":
-            return _win_inspect(selectors, max_depth=int(getattr(args, "depth", 6)))
+            return _win_inspect(selectors, max_depth=int(getattr(args, "depth", 30)))
         if command == "send":
             text = Path(args.text_file).read_text(encoding="utf-8") if getattr(args, "text_file", None) else (getattr(args, "text", "") or "")
             return _win_send(
@@ -525,6 +677,8 @@ def run_helper(command: str, args: argparse.Namespace, state_dir: Path | None = 
             return _win_confirm(selectors)
         if command == "status":
             return _win_status(selectors)
+        if command == "capture":
+            return _win_capture(selectors, min_copy_count=int(getattr(args, "min_copy_count", 1)))
         return UiaResult(ok=False, code=2, message=f"Unknown command: {command}")
     except Exception as exc:
         return UiaResult(ok=False, code=15, message=f"UIA helper error: {exc}")

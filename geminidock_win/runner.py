@@ -158,11 +158,14 @@ def dispatch_task(
     record["conv_id"] = resolved_conv_id
     record["status"] = "running"
     record["uia_method"] = res.data.get("method", "")
+    if "fg_ms" in res.data:
+        record["fg_ms"] = res.data["fg_ms"]
     record["updated_at"] = datetime.datetime.now().astimezone().isoformat()
     _save_task_record(task_id, record)
     log_event("info", f"Dispatched task {task_id} (conv_id={resolved_conv_id}) to {project_dir}")
 
-    # Poll result.md until trailing DONE or timeout
+    pre_copy_count = res.data.get("pre_copy_count")
+    # Poll result.md until trailing DONE or UIA Copy auto-capture completes
     deadline = time.monotonic() + max(1.0, timeout_min * 60.0)
     sleep_interval = max(0.05, poll_sec)
     while time.monotonic() < deadline:
@@ -173,6 +176,22 @@ def dispatch_task(
                 record["updated_at"] = datetime.datetime.now().astimezone().isoformat()
                 _save_task_record(task_id, record)
                 log_event("info", f"Task {task_id} completed -> {result_file}")
+                return EXIT_OK, record
+
+        if not mock and isinstance(pre_copy_count, int):
+            cap = _call_uia("capture", mock=False, min_copy_count=pre_copy_count + 1)
+            if cap.ok and cap.data.get("ready") and cap.data.get("text"):
+                captured = str(cap.data["text"]).rstrip()
+                if not has_done_marker(captured):
+                    captured = f"{captured}\n\nDONE\n"
+                else:
+                    captured = f"{captured}\n"
+                result_file.write_text(captured, encoding="utf-8")
+                record["status"] = "completed"
+                record["capture_mode"] = "uia_copy_invoke"
+                record["updated_at"] = datetime.datetime.now().astimezone().isoformat()
+                _save_task_record(task_id, record)
+                log_event("info", f"Task {task_id} captured via UIA Copy -> {result_file}")
                 return EXIT_OK, record
 
         if auto_confirm:
