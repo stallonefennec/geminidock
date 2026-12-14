@@ -172,6 +172,7 @@ class TestMcpServer(unittest.TestCase):
             input=req_line,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             env=env,
             timeout=10,
         )

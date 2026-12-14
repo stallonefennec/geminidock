@@ -148,6 +148,9 @@ def handle_request(req: dict) -> dict | None:
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
